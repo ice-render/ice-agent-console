@@ -23,7 +23,6 @@
  * 链接本身就带上了模式。
  */
 import { runAgent } from './client';
-import { runAgentLocally } from './local-agent';
 import type { RunTransport } from './run-input';
 
 export type RunMode = 'server' | 'demo';
@@ -55,7 +54,17 @@ export function resolveRunMode(search: string, buildDefaultDemo: boolean = BUILD
   return buildDefaultDemo ? 'demo' : 'server';
 }
 
-/** 按模式取 transport。 */
+/**
+ * 按模式取 transport。
+ *
+ * demo 分支**按需加载** `local-agent`（它拖进 `scripted.ts` / `scenarios.ts` / `dsl-to-events.ts`，
+ * 剧本数据约 60KB 源码）：首屏只画工艺图时用不到它；第一次真正跑 run 时才下载
+ * 异步 chunk `demo-agent`。server 模式直接给 `runAgent`（fetch + SSE），不带任何剧本代码。
+ */
 export function pickTransport(mode: RunMode): RunTransport {
-  return mode === 'demo' ? runAgentLocally : runAgent;
+  if (mode === 'server') return runAgent;
+  return (request, handlers, signal) =>
+    import(/* webpackChunkName: "demo-agent" */ './local-agent').then((mod) =>
+      mod.runAgentLocally(request, handlers, signal)
+    );
 }

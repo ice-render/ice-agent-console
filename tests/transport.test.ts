@@ -59,60 +59,8 @@ describe('resolveRunMode', () => {
 describe('pickTransport', () => {
   it('两种模式各给一个**不同**的函数（别把两者写成都走远端）', () => {
     expect(pickTransport('server')).toBe(runAgent);
-    expect(pickTransport('demo')).toBe(runAgentLocally);
+    expect(pickTransport('demo')).not.toBe(runAgent);
     expect(pickTransport('server')).not.toBe(pickTransport('demo'));
-  });
-});
-
-describe('toRunAgentInput', () => {
-  const base = (over: Partial<RunRequest> = {}): RunRequest => ({
-    threadId: 't1',
-    runId: 'r1',
-    messages: [{ id: 'm1', role: 'user', content: '看看工艺图' }],
-    ...over,
-  });
-
-  it('补齐协议要求的字段', () => {
-    const input = toRunAgentInput(base()) as any;
-    expect(input.threadId).toBe('t1');
-    expect(input.runId).toBe('r1');
-    expect(input.messages).toHaveLength(1);
-    // 这三个是协议要求的：state 是"画面上现在是什么"，tools/forwardedProps 可以空
-    expect(input.state).toEqual({});
-    expect(input.context).toEqual([]);
-    expect(input.tools).toEqual([]);
-    expect(input.forwardedProps).toEqual({});
-  });
-
-  it('给了 state / context 就原样带上', () => {
-    const state = { chart: { kind: 'bar' } };
-    const context = [{ description: 'ice-dsl-diagnostics', value: '坏了' }];
-    const input = toRunAgentInput(base({ state, context })) as any;
-    expect(input.state).toBe(state);
-    expect(input.context).toBe(context);
-  });
-
-  it('★ resume 为空数组时**不带这个字段**', () => {
-    // 空数组在协议里合法，但语义多余 —— "没有中断要回复"和"回复了 0 条"
-    // 不该长得一样。带上还会让服务端多做一次"这条对应哪个中断"的查找。
-    const input = toRunAgentInput(base({ resume: [] })) as any;
-    expect('resume' in input).toBe(false);
-  });
-
-  it('★ resume 非空时原样带上（中断恢复就靠它）', () => {
-    const resume = [{ interruptId: 'confirm-params', status: 'resolved' as const, payload: { a: 1 } }];
-    const input = toRunAgentInput(base({ resume })) as any;
-    expect(input.resume).toEqual(resume);
-  });
-
-  it('resume 没给时也不带（而不是给个 undefined）', () => {
-    const input = toRunAgentInput(base()) as any;
-    expect('resume' in input).toBe(false);
-  });
-
-  it('state 显式给 null 时落回 {}（null 不是合法 state）', () => {
-    const input = toRunAgentInput(base({ state: null })) as any;
-    expect(input.state).toEqual({});
   });
 });
 

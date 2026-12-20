@@ -31,7 +31,7 @@ import {
   type ThreadState,
 } from '../domain/agui/reducer';
 import { ChatView, shieldFromCanvas } from '../view/chat';
-import { StageView, type StageMountResult } from '../view/stage';
+import { StageView, preloadChartLayer, preloadFormLayer, type StageMountResult } from '../view/stage';
 import type { WidgetAction } from '../view/widget-layer';
 
 // ---------------------------------------------------------------------------
@@ -150,6 +150,16 @@ class AgentConsolePage {
   private pendingDiagnostics: string | null;
   private failedTool: string | null;
   private autoRepairUsed: boolean;
+  /**
+   * effects 串行执行链。
+   *
+   * 图表图层是**按需异步加载**的（`StageView.mountChart` 要等 chunk），effect 从同步变成
+   * 异步后，同一轮事件里「先 mount 再 append-rows」这类顺序不能乱 —— 这里把每一批 effects
+   * 串成一条链，按 `dispatch` 的到达顺序逐个落定。
+   */
+  private effectChain: Promise<void> = Promise.resolve();
+  /** 尚未执行完的 effect 批次数（调试句柄的 `busy()` 与 `getState` 的 idle 遮蔽用）。 */
+  private effectsPending = 0;
   private readonly stage: StageView;
   private readonly view: ChatView;
 
@@ -337,7 +347,7 @@ class AgentConsolePage {
      * 数据从 `shared/water-process-case.ts` 来 —— 放 `shared/` 的唯一原因就是这里：
      * 服务端写计划、前端画图，一份来源。
      */
-    if (this.stage.mount('render_diagram', WATER_PROCESS_DSL).ok) {
+    if (this.stage.mountDiagram(WATER_PROCESS_DSL).ok) {
       this.updateMeta();
     }
 
@@ -412,7 +422,16 @@ class AgentConsolePage {
      * 布局反转之后"最后一张卡片"这个概念已经不存在了。
      */
     (globalThis as any).__iceAgentConsole = {
-      getState: () => this.state,
+      /**
+       * 读状态。effects 还没落定时把 `idle` 遮成 `running` —— 否则 `settleAfter` 这类
+       * 「等 idle」的判据会在图层还没挂完时就提前返回（异步加载的窗口）。
+       */
+      getState: () =>
+        this.effectsPending > 0 && this.state.status === 'idle'
+          ? { ...this.state, status: 'running' as const }
+          : this.state,
+      /** 这一页是否还有活没干完（一轮 run 在跑，或还有 effects 在队列里）。 */
+      busy: () => this.running || this.effectsPending > 0,
       apiUrl: () => apiUrl(),
       /**
        * 这次跑的是哪一路 transport（`'server'` / `'demo'`）。
@@ -487,6 +506,9 @@ class AgentConsolePage {
     this.inputEl.focus();
     this.updateMeta();
 
+    // 首图落墨后空闲预取图表图层（异步 chunk）—— 不抢首帧，切图表时也不用等下载。
+    this.scheduleChartPrefetch();
+
     // 开页自动开演 —— 放在最后：上面那些接线（stage / chat / 按钮）都得到位，
     // 否则第一拍的命令没有落点。它自己会等绘图区量到尺寸，所以不用再包一层 rAF。
     if (this.AUTOPLAY) void this.startAutoplay();
@@ -499,23 +521,52 @@ class AgentConsolePage {
 
     // 先渲染再执行 effects：mount 要用渲染阶段创建出来的条目（hint 要写进去）
     this.view.render(this.state);
-
-    const feedback = this.applyEffects(effects);
-    if (feedback !== null) {
-      // 两件事都要做，少一件回路就是断的：
-      //   1. 写进归约状态（界面要能显示"校验没通过"）
-      //   2. 记到 pendingDiagnostics（下一轮 run 要把它塞进 context 送给 agent）
-      // 第一版只做了 1，结果自修复那一轮从来没被触发过——e2e 才把它逼出来。
-      this.pendingDiagnostics = feedback;
-      this.state = reduce(this.state, { type: '@local/diagnostics', text: feedback }).state;
-    }
-
     this.updateMeta();
+
+    if (effects.length === 0) return;
+
+    this.effectsPending++;
+    this.effectChain = this.effectChain.then(async () => {
+      let feedback: string | null = null;
+      try {
+        feedback = await this.applyEffects(effects);
+      } catch (err) {
+        // effect 不该把整条队列打断：记一笔日志，后续批次继续执行
+        console.error('[agent-console] effects 执行失败', err);
+      } finally {
+        if (feedback !== null) {
+          // 两件事都要做，少一件回路就是断的：
+          //   1. 写进归约状态（界面要能显示"校验没通过"）
+          //   2. 记到 pendingDiagnostics（下一轮 run 要把它塞进 context 送给 agent）
+          // 第一版只做了 1，结果自修复那一轮从来没被触发过——e2e 才把它逼出来。
+          this.pendingDiagnostics = feedback;
+          this.state = reduce(this.state, { type: '@local/diagnostics', text: feedback }).state;
+        }
+        this.effectsPending--;
+        this.updateMeta();
+      }
+    });
   }
 
 
-  /** 执行 effects。返回本轮新产生的诊断文本（如果有）。 */
-  applyEffects(effects: Effect[]): string | null {
+  /** 等当前已排队的 effects 全部落定。 */
+  private async flushEffects(): Promise<void> {
+    // 队列里可能还有「effect 又触发 dispatch」的追加（目前没有，但保持链式等待的语义）
+    let current: Promise<void>;
+    do {
+      current = this.effectChain;
+      await current;
+    } while (current !== this.effectChain);
+  }
+
+
+  /**
+   * 执行 effects（**按到达顺序串行**）。返回本轮新产生的诊断文本（如果有）。
+   *
+   * 只有 `mount-chart` / `append-rows` 需要 await（图表图层是按需加载的异步 chunk）；
+   * 其余 effect 仍是同步的，但统一在同一个队列里按顺序执行。
+   */
+  async applyEffects(effects: Effect[]): Promise<string | null> {
     let diagnostics: string | null = null;
 
     for (const effect of effects) {
@@ -523,7 +574,7 @@ class AgentConsolePage {
         case 'mount-chart': {
           const entry = this.view.entry(effect.toolCallId);
           const tool = entry?.tool ?? '';
-          const result = this.stage.mount(tool, effect.dsl, effect.toolCallId);
+          const result = await this.stage.mount(tool, effect.dsl, effect.toolCallId);
           if (result.ok) {
             entry?.markMounted(this.hintFor(tool, effect.dsl, result));
             this.view.markActive(effect.toolCallId);
@@ -541,7 +592,7 @@ class AgentConsolePage {
             // 快路径判不了（比如类目轴要补 xAxis.data）→ 退回全量重绘。
             // 慢一点但一定对，这比"看起来更快但偶尔画错"强。
             if (this.state.sharedState?.chart) {
-              const result = this.stage.mount('render_chart', this.state.sharedState.chart);
+              const result = await this.stage.mount('render_chart', this.state.sharedState.chart);
               if (!result.ok) diagnostics = result.diagnostics;
             }
           }
@@ -572,7 +623,7 @@ class AgentConsolePage {
           const result = this.stage.patchDiagram(effect, patchedDsl);
           if (result === null) {
             if (patchedDsl) {
-              const fallback = this.stage.mount('render_diagram', patchedDsl);
+              const fallback = await this.stage.mount('render_diagram', patchedDsl);
               if (!fallback.ok) diagnostics = fallback.diagnostics;
             }
           }
@@ -770,6 +821,9 @@ class AgentConsolePage {
         // 只有自动开演那一轮带 signal（见上面 controller 的注释）
         controller?.signal
       );
+      // RUN_FINISHED 已经把状态推回 idle，但最后几条事件派生的 effects
+      // （尤其按需加载的图表图层）可能还没落定 —— 等队列清空再收 running。
+      await this.flushEffects();
     } finally {
       this.running = false;
       this.sendEl!.disabled = false;
@@ -795,6 +849,24 @@ class AgentConsolePage {
     }
 
     this.updateMeta();
+  }
+
+
+  /**
+   * 首图落墨后空闲预取图表图层（异步 chunk `chart-layer`）。
+   *
+   * 用 `requestIdleCallback`（不支持就退 300ms 定时器）：不抢首帧的带宽 / 主线程；
+   * 预取成功后第一次切图表不再等下载，失败则等真正要挂图表时由 `mountChart` 重试并给诊断。
+   */
+  scheduleChartPrefetch(): void {
+    const w = globalThis as any;
+    const run = () => {
+      // 两块按需图层一起预取：都只占很小的异步 chunk，切图层 / 进中断时不用再等下载
+      void preloadChartLayer();
+      void preloadFormLayer();
+    };
+    if (typeof w.requestIdleCallback === 'function') w.requestIdleCallback(run, { timeout: 1500 });
+    else setTimeout(run, 300);
   }
 
 

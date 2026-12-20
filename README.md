@@ -1273,6 +1273,7 @@ ice-agent-console/
 │   ├── llm-check.ts         npm run llm:check —— 配完模型先跑这个
 │   ├── shoot-docs.cjs       npm run shoot —— 重拍 README 里的截图（含演示模式那张）
 │   ├── deploy-pages.mjs     npm run deploy:pages —— 构建演示产物 + 自检 + 推 gh-pages
+│   ├── check-bundle.mjs     npm run check:bundle —— 产物体积门禁（见 §8.1.1）
 │   ├── seo-check.mjs        npm run seo:check —— 线上 SEO / 爬虫体检（见 §12.6）
 │   ├── layout-model.mjs     离线量重叠（不启浏览器，见 §2.0.2）
 │   ├── layout-sandbox.mjs   布局沙盘：离线试缩放 / 覆写参数（见 §2.0.2）
@@ -1315,6 +1316,22 @@ peer 范围互相兼容，npm 会把顶层那一份铺给所有人 —— `npm l
 （比如手动 `npm i --install-strategy=nested`），那会悄悄造出第二份引擎。
 
 **不用 `file:` 链同级仓库**：那条路有记录在案的坑，见 `docs/upstream-gaps.md` 第 6 条。
+
+### 8.1.1 打包：ESM 优先 + 按需图层（2026-12-20）
+
+`webpack.config.js` 的 `resolve.mainFields` 显式设为 `['module', 'main']`：默认的 `['browser', 'module', 'main']`
+会让没有 `exports` 的家族包/DSL 包命中单文件 UMD —— 摇不了树，且 UMD 里的 `require(...)` 会把 peer 的
+**CJS 与 ESM 两份**一起打进来。配合 `ice-web-components@1.22.5` 的 `sideEffects: false` + `exports` 之后：
+
+| chunk | 何时加载 | raw / gz | 内容 |
+|---|---|---|---|
+| `boot` | 首屏 | ~813KB / ~240KB | 工艺图 + 对话 + 引擎 + 实体设计器 |
+| `chart-layer` | 第一次 `render_chart`（首图后空闲预取） | ~376KB / ~113KB | `ice-chart` + `ice-chart-dsl` + 图表 / 控件条 |
+| `form-layer` | 第一次 `collect_input`（同上预取） | ~22KB / ~8KB | `ice-web-components-dsl` + 表单 |
+| `demo-agent` | 第一次跑 run（demo 模式） | ~26KB / ~12KB | 浏览器内剧本 agent |
+
+改前是单 chunk 2245KB / 654KB gz。`npm run check:bundle` 钉住预算（首屏 ≤280KB gz、全部 JS ≤420KB gz、
+异步 chunk ≥80KB gz），已接进 `npm run verify`。细节与代码纪律见 `AGENTS.md` §3.5。
 
 ### 8.2 双 tsconfig
 

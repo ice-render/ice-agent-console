@@ -104,6 +104,12 @@ module.exports = (env, argv) => {
     },
     resolve: {
       extensions: ['.ts', '.js'],
+      // ⚠️ 默认 `mainFields` 是 `['browser', 'module', 'main']`：家族包里带 `browser` 字段的
+      // （`ice-web-components` 与各 DSL 包）会命中**单文件 UMD**（`dist/index.umd.js`）——
+      // 摇不了树，而且 UMD 里的 `require(...)` 会让 webpack 把 peer（引擎 / 图表 / 控件库）
+      // 的 **CJS 与 ESM 两份都打进来**（实测 boot 里 `index.cjs` 与 `index.mjs` 各 300~500KB）。
+      // 把 `module` 放第一位：统一走 ESM 产物，配合各包的 `sideEffects` 声明摇树。
+      mainFields: ['module', 'main'],
     },
     module: {
       rules: [
@@ -134,6 +140,18 @@ module.exports = (env, argv) => {
       // 直接给 `false` 会替换成字面量 `false`（碰巧对），但给字符串就会漏掉引号。
       new webpack.DefinePlugin({ __ICE_DEMO__: JSON.stringify(demo) }),
     ],
+    /**
+     * 异步 chunk 不要拆成「无名 vendor + chart-layer」两块：图表图层的依赖（`ice-chart` +
+     * `ice-chart-dsl`）整体就应该是那块按需加载的 `chart-layer`，命名稳定、便于缓存与排查
+     * （默认 `defaultVendors` 会把 node_modules 单独再劈一块出来，文件名只剩数字 id）。
+     */
+    optimization: {
+      splitChunks: {
+        cacheGroups: {
+          defaultVendors: false,
+        },
+      },
+    },
     // 打进来的是引擎 + 图表 + DSL 三个库，体积天然大，别刷警告
     performance: { hints: false },
     devServer: {

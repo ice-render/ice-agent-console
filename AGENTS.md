@@ -353,6 +353,9 @@ static 常量/字段  →  static 方法  →  实例字段  →  构造函数  
 | 图 DSL 的校验 / 编译（纯逻辑） | `src/domain/diagram/{types,validate,compile}.ts` |
 | 图 DSL 的结构类型（server 也要用） | `shared/diagram.ts` |
 | **绘图区**（铺满视口 + 图层切换 + 内容比对复用 + 增量改图落点） | `src/view/stage.ts` |
+| 图层公共契约（`LayerHost` / `StageLayerKind` / `layerEl`） | `src/view/layer-host.ts` |
+| 图表图层宿主（**异步 chunk `chart-layer`**，带 `ice-chart` + `ice-chart-dsl`） | `src/view/chart-host.ts` |
+| 表单图层宿主（**异步 chunk `form-layer`**，带 `ice-web-components-dsl`） | `src/view/form-host.ts` |
 | 「这批补丁是追加行 / 增删图元 / 其它」的识别（纯逻辑） | `src/domain/agui/state-patch.ts` |
 | 工艺图图层（ice-entity-designer 的画布） | `src/view/diagram-layer.ts` |
 | 内置案例：污水处理工艺图（68 单元 / 81 管线，会被剧本增删） | `shared/water-process-case.ts` |
@@ -397,10 +400,44 @@ effect 的形状没变、只是落点从"最后一张卡片"换成了"绘图区�
 
 ---
 
+## 3.5 首屏体积与按需图层（2026-12-20 定，只许更省）
+
+一次打包治理把首屏从**单 chunk 2245KB raw / 654KB gz** 压到 **813KB raw / 240KB gz**（-63% gz），
+并且仍维持在 git 历史里可复现的门禁下：
+
+| chunk | 何时加载 | 现在大小（raw / gz） | 内容 |
+|---|---|---|---|
+| `boot` | 首屏（`index.html` 只引它） | ~813KB / ~240KB | 工艺图（diagram 层）+ 对话 + 引擎 + 实体设计器 |
+| `chart-layer` | 第一次 `render_chart`（首图落墨后空闲预取） | ~376KB / ~113KB | `ChartHost` + `ChartAdapter` + `ice-chart` + `ice-chart-dsl` + 控件条 |
+| `form-layer` | 第一次 `collect_input`（同上预取） | ~22KB / ~8KB | `FormHost` + `ice-web-components-dsl` |
+| `demo-agent` | 第一次跑 run（demo 模式） | ~26KB / ~12KB | `local-agent` + `scripted` + `scenarios` |
+
+四条纪律：
+
+1. **不要把 `chart-host.ts` / `form-host.ts` / `chart-adapter.ts` / `form-layer.ts` / `local-agent.ts`
+   改回 `stage.ts` / `boot.ts` / `transport.ts` 的静态 import** —— 一改就被拖回 `boot`，
+   `npm run check:bundle` 会红（它的判据之一就是「必须存在 ≥80KB gz 的异步 chunk」）。
+   三个 loader 都写在 `stage.ts` / `transport.ts` 里（动态 `import(/* webpackChunkName: ... */)`）。
+2. **`resolve.mainFields: ['module', 'main']` 必须保留**（`webpack.config.js`）。默认 `['browser','module','main']`
+   会让没有 `exports` 的家族包（`ice-web-components` 在 1.22.5 之前、各 DSL 包）命中单文件 UMD：
+   摇不了树，而且 UMD 里的 `require(...)` 会让 webpack 把 peer 的 CJS 与 ESM **两份都打进来**
+   （实测 boot 里 `index.cjs` 与 `index.mjs` 各 300~500KB）。`ice-web-components@1.22.5` 起已补
+   `sideEffects: false` + `exports`，但 DSL 包仍靠这条 mainFields 命中 `dist/index.mjs`。
+3. **`StageView.mount()` / `mountChart()` / `mountForm()` 是 async**；`boot.applyEffects()` 也必须 async，
+   且每个 `dispatch` 的 effects 由 `effectChain` **串行**执行（同一轮里「先 mount 再 append-rows」顺序不能乱）。
+   调试句柄的 `getState()` 在 `effectsPending > 0` 时会把 `idle` 遮成 `running`，`busy()` 给真实忙闲 ——
+   e2e 的 `waitSettled` 依赖这条才不会在异步图层挂载完成前提前返回。
+   `mount-chart` 的异步加载失败（断网 / 产物缺失）走**结构化诊断**回给 agent（不切画面、不炸队列）。
+4. **预取**：`boot.scheduleChartPrefetch()` 在首图落墨后 `requestIdleCallback({timeout:1500})` 同时预取
+   chart / form 两块 chunk —— 不抢首帧带宽，第一次切图层也不用等下载。
+
+新增 effect / 新按需模块时，先过一遍 `npm run check:bundle`（预算：首屏 ≤280KB gz、全部 JS ≤420KB gz、
+最大异步 chunk ≥80KB gz；**只许往下调**）。
+
 ## 4. 验证
 
 ```bash
-npm run verify        # types:check + jest + build
+npm run verify        # types:check + jest + build + check:bundle（产物体积门禁）
 npm run verify:full   # 上面 + playwright
 ```
 

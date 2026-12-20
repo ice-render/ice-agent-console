@@ -53,14 +53,71 @@
  */
 import { COLLECT_INPUT_TOOL, RENDER_DIAGRAM_TOOL, type ZoomDirection } from '../../shared/contract';
 import type { InteractionHandlers } from './chart-adapter';
-import { ChartAdapter } from './chart-adapter';
+import type { ChartHost } from './chart-host';
 import { DiagramLayer, type DiagramRegion } from './diagram-layer';
-import { FormLayer } from './form-layer';
-import { WidgetLayer, type WidgetAction } from './widget-layer';
+import type { FormHost } from './form-host';
+import type { WidgetAction } from './widget-layer';
 import { shieldFromCanvas } from './dom-shield';
 import { formatDiagramDiagnostics, validateDiagramDsl, type DiagramDiagnostic } from '../domain/diagram/validate';
+import { layerEl, type LayerHost, type StageLayerKind } from './layer-host';
 
-export type StageLayerKind = 'diagram' | 'chart' | 'form';
+export type { StageLayerKind } from './layer-host';
+
+/**
+ * **图表图层按需加载**：`chart-host.ts` 带着 `ice-chart`（391KB）+ `ice-chart-dsl`，
+ * 只有第一次需要显示图表时才下载 / 解析 —— 首屏（工艺图 + 对话）不被它拖慢。
+ *
+ * 失败不缓存（下次还能重试）；调用方 `mountChart` 会把失败转成结构化诊断回给 agent，
+ * 而不是让整条 effect 队列炸掉。
+ */
+let chartHostModule: Promise<typeof import('./chart-host')> | null = null;
+
+function loadChartHost(): Promise<typeof import('./chart-host')> {
+  if (!chartHostModule) {
+    chartHostModule = import(/* webpackChunkName: "chart-layer" */ './chart-host').catch((err) => {
+      chartHostModule = null;
+      throw err;
+    });
+  }
+  return chartHostModule;
+}
+
+/**
+ * 空闲预取图表图层（首图落墨后由 boot 调度）。
+ *
+ * `requestIdleCallback` 里跑：不抢首帧的带宽与主线程；预取完成后第一次切图表不再等下载。
+ * 失败静默（真正要挂图表时 `mountChart` 会再试一次并给出诊断）。
+ */
+export function preloadChartLayer(): Promise<void> {
+  return loadChartHost().then(
+    () => undefined,
+    () => undefined
+  );
+}
+
+/**
+ * **表单图层按需加载**：`form-host.ts` 带着 `ice-web-components-dsl` 与它用到的控件
+ * （表单 / 输入 / 选择 / 按钮等），同样是首屏用不到、第一次 `collect_input` 才需要的 chunk。
+ */
+let formHostModule: Promise<typeof import('./form-host')> | null = null;
+
+function loadFormHost(): Promise<typeof import('./form-host')> {
+  if (!formHostModule) {
+    formHostModule = import(/* webpackChunkName: "form-layer" */ './form-host').catch((err) => {
+      formHostModule = null;
+      throw err;
+    });
+  }
+  return formHostModule;
+}
+
+/** 空闲预取表单图层（与图表图层一起在首图落墨后调度）。 */
+export function preloadFormLayer(): Promise<void> {
+  return loadFormHost().then(
+    () => undefined,
+    () => undefined
+  );
+}
 
 export interface StageMountResult {
   ok: boolean;
@@ -84,26 +141,6 @@ export interface StageOptions {
   widgets?: StageWidgets;
   /** 表单层提交（且校验通过）时回调。 */
   onFormSubmit?: (values: Record<string, any>, toolCallId: string) => void;
-}
-
-/** 控件条高度（CSS 像素）。与 `.stage-widget` 的 CSS 写的是同一个数，改一处要改两处。 */
-const WIDGET_BAR_HEIGHT = 56;
-
-/** 一层在 DOM 里的宿主。三个实现（diagram / chart / form）都关在这一个文件里。 */
-interface LayerHost {
-  readonly kind: StageLayerKind;
-  /** 该层的根元素（`.stage-layer`），显隐就是切它的 `hidden`。 */
-  readonly el: HTMLElement;
-  /**
-   * 该层**看得见的那块卡片**（工艺图没有卡片，所以可选）。
-   *
-   * 图表层是"层根即卡片"，表单层是"层根整屏透明 + 里面那块 `.stage-form` 才是卡片"——
-   * 点「✕」与装指针屏蔽都要落在**卡片**上，落在层根上会跑到屏幕角落（表单那次就是）
-   * 或者挡住卡片里面的画布（图表那次就是）。
-   */
-  readonly cardEl?: HTMLElement;
-  fit(width: number, height: number): void;
-  destroy(): void;
 }
 
 /**
@@ -180,7 +217,7 @@ export class StageView {
    * @param dsl        工具的参数（一份 DSL 文档）
    * @param toolCallId 这次调用在协议里的 id（控件条 / 表单上行时要带上）
    */
-  mount(tool: string, dsl: unknown, toolCallId = ''): StageMountResult {
+  async mount(tool: string, dsl: unknown, toolCallId = ''): Promise<StageMountResult> {
     // 先量尺寸再动手 —— 见 `__measure()`。调用顺序不该是承重的。
     this.__measure();
     const kind = stageKindOf(tool);
@@ -237,9 +274,24 @@ export class StageView {
    * 这也是旧实现里"不要用 `renderChartDsl`"那条结论的自然延伸 —— 现在连"每张卡片一个
    * 实例"都省掉了。
    */
-  mountChart(dsl: unknown, toolCallId = ''): StageMountResult {
+  async mountChart(dsl: unknown, toolCallId = ''): Promise<StageMountResult> {
+    let mod: typeof import('./chart-host');
+    try {
+      mod = await loadChartHost();
+    } catch (err) {
+      // 异步 chunk 加载失败（断网 / 产物缺失）：不切画面，把原因作为诊断回给调用方。
+      return {
+        ok: false,
+        diagnostics: `[错误] 图表图层加载失败：${(err as Error).message}`,
+        kind: null,
+        built: false,
+      };
+    }
+
+    // await 期间图层可能被别的调用建好（串行队列下一般不发生，但保持幂等）—— 重新取一次。
     const existing = this.layers.get('chart') as ChartHost | undefined;
-    const host = existing ?? new ChartHost(this.options, this.cssWidth, this.cssHeight, () => this.chartToolCallId);
+    const host =
+      existing ?? new mod.ChartHost(this.options, this.cssWidth, this.cssHeight, () => this.chartToolCallId);
 
     const result = host.mount(dsl);
     if (!result.ok) {
@@ -263,10 +315,22 @@ export class StageView {
    * 表单 DSL 是一次性编译的（`renderFormDsl` 建控件、挂校验、算高度），没有"改一张表单"
    * 这种操作。而且一次 `collect_input` 对应一次中断，本来也不会连着来两张同样的表。
    */
-  mountForm(dsl: unknown, toolCallId = ''): StageMountResult {
+  async mountForm(dsl: unknown, toolCallId = ''): Promise<StageMountResult> {
+    let mod: typeof import('./form-host');
+    try {
+      mod = await loadFormHost();
+    } catch (err) {
+      return {
+        ok: false,
+        diagnostics: `[错误] 表单图层加载失败：${(err as Error).message}`,
+        kind: null,
+        built: false,
+      };
+    }
+
     let host: FormHost;
     try {
-      host = new FormHost(dsl, this.cssWidth, toolCallId, this.options);
+      host = new mod.FormHost(dsl, this.cssWidth, toolCallId, this.options);
     } catch (err) {
       return { ok: false, diagnostics: (err as Error).message, kind: null, built: false };
     }
@@ -719,15 +783,6 @@ export class StageView {
 // 三个图层宿主
 // ---------------------------------------------------------------------------
 
-/** 建一个 `.stage-layer` 根。 */
-function layerEl(kind: StageLayerKind): HTMLElement {
-  const el = document.createElement('div');
-  el.className = 'stage-layer';
-  el.dataset.kind = kind;
-  el.hidden = true;
-  return el;
-}
-
 /**
  * 工艺图的宿主。
  *
@@ -767,204 +822,6 @@ class DiagramHost implements LayerHost {
 
   destroy(): void {
     this.layer.destroy();
-  }
-}
-
-/**
- * 图表的宿主：**两块画布**（图表 + 控件条），两个 ICE 实例。
- *
- * 为什么控件条不在图表那张画布上直接画：`ice-chart` 内部自己 `new ICE()`，
- * 不接受外部实例；硬塞只能走 `addMark`，而那是**按数据坐标**摆位的槽位
- * （适合"锚在异常点上的浮动按钮"），不适合"绘图区底部一条控件栏"。两种需求，两个层。
- *
- * 控件条挂在宿主**底部**（CSS `position:absolute; bottom:…`），也就是"浮在绘图区底部"。
- */
-class ChartHost implements LayerHost {
-  readonly kind = 'chart' as const;
-  readonly el: HTMLElement;
-  /** 图表层的层根**就是**那张卡片（CSS 给的背景 / 圆角 / 阴影）。 */
-  readonly cardEl: HTMLElement;
-
-  private readonly chartWrap: HTMLElement;
-  private readonly widgetWrap: HTMLElement;
-  private readonly adapter: ChartAdapter;
-  private readonly widgetLayer: WidgetLayer | null;
-  /** 图真画出来了才把控件条亮出来（校验没过的图表不该白占第二块画布）。 */
-  private widgetShown = false;
-  private cssWidth = 0;
-  private cssHeight = 0;
-
-  constructor(
-    options: StageOptions,
-    cssWidth: number,
-    cssHeight: number,
-    private readonly toolCallId: () => string
-  ) {
-    this.el = layerEl('chart');
-    this.cardEl = this.el;
-
-    this.chartWrap = document.createElement('div');
-    this.chartWrap.className = 'stage-chart';
-    const chartCanvas = document.createElement('canvas');
-    this.chartWrap.append(chartCanvas);
-    // 图表的实例是 `createChart` 自己建的（上游缺口第 7 条），所以 `ChartAdapter` 里
-    // 拿不到外部实例 —— 这是三个图层里唯一不能共用引擎的一个。
-    this.adapter = new ChartAdapter(chartCanvas, options.handlers ?? {});
-
-    this.widgetWrap = document.createElement('div');
-    this.widgetWrap.className = 'stage-widget';
-    this.widgetWrap.hidden = true;
-    if (options.widgets) {
-      const widgets = options.widgets;
-      this.widgetLayer = new WidgetLayer(widgets.actions, {
-        height: WIDGET_BAR_HEIGHT,
-        onAction: (actionId) => widgets.onAction(actionId, this.toolCallId()),
-      });
-      this.widgetWrap.append(this.widgetLayer.canvas);
-    } else {
-      this.widgetLayer = null;
-    }
-
-    this.el.append(this.chartWrap, this.widgetWrap);
-    this.fit(cssWidth, cssHeight);
-  }
-
-  /** 挂一份图表 DSL。校验没过时**不提交**（`ChartAdapter.mount` 在 `setOption` 之前就返回了）。 */
-  mount(dsl: any): { ok: boolean; diagnostics: string | null } {
-    const result = this.adapter.mount(dsl);
-    if (!result.ok) return result;
-    if (this.widgetLayer && !this.widgetShown) {
-      this.widgetShown = true;
-      this.widgetWrap.hidden = false;
-    }
-    this.fit(this.cssWidth, this.cssHeight);
-    return result;
-  }
-
-  appendRows(rows: any[][]): boolean {
-    return this.adapter.appendRows(rows);
-  }
-
-  pointAt(value: any): boolean {
-    return this.adapter.pointAt(value);
-  }
-
-  clearPoint(): void {
-    this.adapter.clearPoint();
-  }
-
-  widgetRects(): Array<{ id: string; top: number; left: number; width: number; height: number }> {
-    return this.widgetLayer?.buttonRects() ?? [];
-  }
-
-  fit(width: number, height: number): void {
-    if (width > 0 && height > 0) {
-      this.cssWidth = width;
-      this.cssHeight = height;
-    }
-    // 尺寸一律**问容器**，不在 JS 里重算一遍 CSS 的盒子 —— 那等于把布局抄一份，
-    // 改一次 CSS 就得改一次 JS（控件条高度、间距、内边距全在里面）。
-    const chartW = this.chartWrap.clientWidth;
-    const chartH = this.chartWrap.clientHeight;
-    if (chartW > 0 && chartH > 0) this.adapter.resize(chartW, chartH);
-    if (this.widgetLayer) {
-      const w = this.widgetWrap.clientWidth || this.cssWidth;
-      if (w > 0) this.widgetLayer.fit(w);
-    }
-  }
-
-  destroy(): void {
-    this.widgetLayer?.destroy();
-    this.adapter.destroy();
-  }
-}
-
-/** 表单的宿主：一块居中浮在绘图区上的画布。 */
-class FormHost implements LayerHost {
-  readonly kind = 'form' as const;
-  readonly el: HTMLElement;
-  /** 表单层的层根是整屏透明的，**卡片是里面那块 `.stage-form`**。 */
-  readonly cardEl: HTMLElement;
-  readonly diagnostics: string | null;
-
-  private readonly wrap: HTMLElement;
-  private readonly layer: FormLayer;
-  private readonly cssWidth: number;
-
-  constructor(dsl: any, cssWidth: number, toolCallId: string, options: StageOptions) {
-    this.cssWidth = cssWidth;
-    this.el = layerEl('form');
-    this.wrap = document.createElement('div');
-    this.wrap.className = 'stage-form';
-    this.cardEl = this.wrap;
-
-    let diagnostics: string | null = null;
-    this.layer = new FormLayer(dsl, this.__available(), {
-      onDiagnostics: (text) => {
-        diagnostics = text;
-      },
-      onSubmit: (values) => options.onFormSubmit?.(values, toolCallId),
-    });
-    this.diagnostics = diagnostics;
-
-    this.wrap.append(this.layer.canvas);
-    this.el.append(this.wrap);
-    // 构造时还没进 DOM，`__available()` 拿到的多半是兜底值；`show()` 里那次 fit 会纠正。
-    this.fit(cssWidth, 0);
-  }
-
-  fit(width: number, height: number): void {
-    const w = this.__available() || width || this.cssWidth;
-    if (w > 0) this.layer.fit(w);
-  }
-
-  submitPoint(): { x: number; y: number } | null {
-    const rect = this.layer.submitRect();
-    if (!rect) return null;
-    // canvas 里没有 DOM 目标可点击，只能按引擎给的绝对原点 + 画布在页面里的位置算
-    const box = this.layer.canvas.getBoundingClientRect();
-    return { x: box.left + rect.left + rect.width / 2, y: box.top + rect.top + rect.height / 2 };
-  }
-
-  values(): Record<string, any> {
-    return this.layer.values();
-  }
-
-  setValues(values: Record<string, any>): void {
-    this.layer.setValues(values);
-  }
-
-  fieldTexts(): Array<{ name: string; text: string | null }> {
-    return this.layer.fieldTexts();
-  }
-
-  markSubmitted(): void {
-    this.layer.markSubmitted();
-  }
-
-  destroy(): void {
-    this.layer.destroy();
-  }
-
-  /**
-   * 表单能给多宽。
-   *
-   * ⚠️ 必须量**内容盒**，不能用 `clientWidth`：`clientWidth` **包含内边距**，
-   * 而画布是 `display:block` 排在内容盒里的。用 `clientWidth` 的话
-   * `fitCanvasToDisplaySize` 会把画布显式设成"比内容盒宽 `padding*2`"，
-   * 直接溢出面板（表现是右边一截压在边框外面）。
-   *
-   * 量不到（构造时还没进 DOM）时退回一个保守值 ——
-   * 反正 `fit()` 在 `show()` 里会立刻用真实宽度纠正一次。
-   */
-  private __available(): number {
-    const wrap = this.wrap;
-    const style = wrap.ownerDocument.defaultView?.getComputedStyle(wrap);
-    const padL = parseFloat(style?.paddingLeft ?? '0') || 0;
-    const padR = parseFloat(style?.paddingRight ?? '0') || 0;
-    const inner = wrap.clientWidth - padL - padR;
-    if (inner > 0) return inner;
-    return Math.min(720, Math.max(320, this.cssWidth - 64));
   }
 }
 
