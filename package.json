@@ -28,7 +28,7 @@
   },
   "dependencies": {
     "@ag-ui/core": "0.0.59",
-    "@damoqiongqiu/ice-chart": "0.30.19",
+    "@damoqiongqiu/ice-chart": "0.30.21",
     "@damoqiongqiu/ice-chart-dsl": "0.6.5",
     "ice-entity-designer": "0.13.0",
     "ice-render": "4.3.1",
